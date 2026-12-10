@@ -730,9 +730,17 @@ export default function BuyerWorkspace() {
                       </button>
                     </div>
                     {trip.error && (
-                      <p role="status" className="buyer-inline-error">
-                        {trip.error}
-                      </p>
+                      <div role="status" className="buyer-inline-error">
+                        <span>{trip.error}</span>
+                        <button
+                          type="button"
+                          className="buyer-retry-link"
+                          onClick={() => void mapPlaces()}
+                          disabled={routing}
+                        >
+                          Retry
+                        </button>
+                      </div>
                     )}
                   </div>
                 ))}

@@ -601,6 +601,29 @@
   color: var(--buyer-red);
   font-size: 12px;
   margin-top: 8px !important;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.buyer-retry-link {
+  background: none;
+  border: none;
+  color: var(--buyer-accent);
+  font-size: 12px;
+  font-weight: 500;
+  cursor: pointer;
+  padding: 0;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+.buyer-retry-link:hover {
+  color: var(--buyer-accent-hover, var(--buyer-accent));
+}
+.buyer-retry-link:disabled {
+  color: var(--buyer-muted);
+  cursor: not-allowed;
+  text-decoration: none;
 }
 .buyer-assumptions {
   margin-top: 17px;
