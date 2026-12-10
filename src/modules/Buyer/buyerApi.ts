@@ -5,40 +5,32 @@ import type {
   ElevationProfile,
   WeatherSample
 } from './types'
+import { resilientPost, ApiError } from '../../utils/resilientFetch'
+
+export { ApiError }
 
 const base = (
   import.meta.env.VITE_BUYER_API_BASE_URL ||
   (import.meta.env.DEV ? '/api' : import.meta.env.VITE_API_BASE_URL || '/api')
 ).replace(/\/$/, '')
+
+/** Request options by endpoint type */
+const requestConfig = {
+  /** Fast operations - fail quickly */
+  fast: { maxRetries: 2, timeout: 10000, baseDelay: 500 },
+  /** Standard operations - balanced retry */
+  standard: { maxRetries: 3, timeout: 25000, baseDelay: 1000 },
+  /** Optional enrichment - more patient */
+  enrichment: { maxRetries: 2, timeout: 15000, baseDelay: 1000 }
+} as const
+
 async function post<T>(
   path: string,
   body: unknown,
-  signal: AbortSignal
+  signal: AbortSignal,
+  config: keyof typeof requestConfig = 'standard'
 ): Promise<T> {
-  const response = await fetch(`${base}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-    signal
-  })
-  let data: unknown
-  try {
-    data = await response.json()
-  } catch {
-    throw new Error(
-      'The location API returned an unreadable response. Check that the API is running.'
-    )
-  }
-  if (!response.ok)
-    throw new Error(
-      data &&
-        typeof data === 'object' &&
-        'error' in data &&
-        typeof data.error === 'string'
-        ? data.error
-        : 'Location request failed. Please try again.'
-    )
-  return data as T
+  return resilientPost<T>(`${base}${path}`, body, signal, requestConfig[config])
 }
 const coordinate = (value: unknown): value is Coordinate =>
   Array.isArray(value) &&
@@ -53,7 +45,7 @@ export async function findPlaces(
 ): Promise<Place[]> {
   const data = await post<{
     features: { id: string; center: Coordinate; place_name: string }[]
-  }>('/geocoding/search', { query, limit: 5, proximity }, signal)
+  }>('/geocoding/search', { query, limit: 5, proximity }, signal, 'fast')
   if (!Array.isArray(data.features))
     throw new Error('Location search returned an invalid result.')
   return data.features
@@ -113,45 +105,36 @@ export async function fetchRouteElevation(
   start: Coordinate,
   end: Coordinate,
   roundTrip: boolean,
-  parent: AbortSignal
+  signal: AbortSignal
 ): Promise<ElevationProfile> {
-  const controller = new AbortController()
-  const cancel = () => controller.abort()
-  if (parent.aborted) controller.abort()
-  parent.addEventListener('abort', cancel, { once: true })
-  const deadline = setTimeout(cancel, 15000)
-  try {
-    const data = await post<{ elevation: ElevationProfile }>(
-      '/directions/elevation',
-      { start, end, roundTrip },
-      controller.signal
+  const data = await post<{ elevation: ElevationProfile }>(
+    '/directions/elevation',
+    { start, end, roundTrip },
+    signal,
+    'enrichment'
+  )
+  const profile = data.elevation
+  if (
+    !profile ||
+    !['available', 'partial', 'unavailable'].includes(profile.status) ||
+    !Array.isArray(profile.samples) ||
+    profile.samples.length > 512 ||
+    !Number.isFinite(profile.sampleSpacingMeters) ||
+    profile.sampleSpacingMeters < 0 ||
+    !profile.samples.every(
+      (sample: ElevationProfile['samples'][number]) =>
+        sample &&
+        Number.isFinite(sample.distanceMeters) &&
+        sample.distanceMeters >= 0 &&
+        (sample.elevationMeters === null ||
+          Number.isFinite(sample.elevationMeters))
+    ) ||
+    ![profile.ascentMeters, profile.descentMeters].every(
+      (value) => value === null || (Number.isFinite(value) && value >= 0)
     )
-    const profile = data.elevation
-    if (
-      !profile ||
-      !['available', 'partial', 'unavailable'].includes(profile.status) ||
-      !Array.isArray(profile.samples) ||
-      profile.samples.length > 512 ||
-      !Number.isFinite(profile.sampleSpacingMeters) ||
-      profile.sampleSpacingMeters < 0 ||
-      !profile.samples.every(
-        (sample: ElevationProfile['samples'][number]) =>
-          sample &&
-          Number.isFinite(sample.distanceMeters) &&
-          sample.distanceMeters >= 0 &&
-          (sample.elevationMeters === null ||
-            Number.isFinite(sample.elevationMeters))
-      ) ||
-      ![profile.ascentMeters, profile.descentMeters].every(
-        (value) => value === null || (Number.isFinite(value) && value >= 0)
-      )
-    )
-      throw new Error('Invalid elevation profile')
-    return profile
-  } finally {
-    clearTimeout(deadline)
-    parent.removeEventListener('abort', cancel)
-  }
+  )
+    throw new Error('Invalid elevation profile')
+  return profile
 }
 
 export async function findDiscoveryPlaces(
@@ -230,7 +213,8 @@ export async function fetchWeather(
   const data = await post<{ samples: WeatherSample[] }>(
     '/weather',
     { coordinates },
-    signal
+    signal,
+    'enrichment'
   )
   if (
     !Array.isArray(data.samples) ||
