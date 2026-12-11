@@ -23,7 +23,10 @@ export default defineConfig({
             if (id.includes('react-dom') || id.includes('react/')) {
               return 'react-vendor'
             }
-            if (id.includes('zustand') || id.includes('@tanstack/react-query')) {
+            if (
+              id.includes('zustand') ||
+              id.includes('@tanstack/react-query')
+            ) {
               return 'state-vendor'
             }
           }
