@@ -51,6 +51,8 @@ import {
   reconcileWorkspace,
   saveWorkspace
 } from './workspaceStorage'
+import { useRouteCalculation } from './useRouteCalculation'
+import { useWorkspaceStore } from './workspaceStore'
 import './buyer.css'
 const BuyerMap = lazy(() => import('./BuyerMap'))
 const NO_TRIPS: LifeTrip[] = []
@@ -119,7 +121,58 @@ export default function BuyerWorkspace() {
   const routeRequestRef = useRef<AbortController | null>(null)
   const routeRequestIdRef = useRef(0)
   const conditionsRef = useRef<HTMLDetailsElement>(null)
-  useEffect(() => () => routeRequestRef.current?.abort(), [])
+  const { cancel: cancelRouteCalculation } = useRouteCalculation()
+  const routingFromStore = useWorkspaceStore((s) => s.routing)
+  const setStoreTrips = useWorkspaceStore((s) => s.setTrips)
+  const setStoreOrigin = useWorkspaceStore((s) => s.setOrigin)
+  const setStoreShortlist = useWorkspaceStore((s) => s.setShortlist)
+  const setStoreActiveVehicle = useWorkspaceStore((s) => s.setActiveVehicle)
+  const setStoreScenario = useWorkspaceStore((s) => s.setScenario)
+  const setStoreConfigurations = useWorkspaceStore((s) => s.setConfigurations)
+  const setStoreTerrainInputs = useWorkspaceStore((s) => s.setTerrainInputs)
+  const setStoreActiveTripId = useWorkspaceStore((s) => s.setActiveTripId)
+
+  // Keep store in sync with local state during migration
+  // Later, the component will read directly from the store
+  useEffect(() => {
+    setStoreOrigin(origin)
+  }, [origin, setStoreOrigin])
+
+  useEffect(() => {
+    setStoreTrips(trips)
+  }, [trips, setStoreTrips])
+
+  useEffect(() => {
+    setStoreShortlist(shortlist)
+  }, [shortlist, setStoreShortlist])
+
+  useEffect(() => {
+    setStoreActiveVehicle(activeVehicle)
+  }, [activeVehicle, setStoreActiveVehicle])
+
+  useEffect(() => {
+    setStoreScenario(scenario)
+  }, [scenario, setStoreScenario])
+
+  useEffect(() => {
+    setStoreConfigurations(configurations)
+  }, [configurations, setStoreConfigurations])
+
+  useEffect(() => {
+    setStoreTerrainInputs(terrainInputs)
+  }, [terrainInputs, setStoreTerrainInputs])
+
+  useEffect(() => {
+    setStoreActiveTripId(activeTripId)
+  }, [activeTripId, setStoreActiveTripId])
+
+  useEffect(
+    () => () => {
+      routeRequestRef.current?.abort()
+      cancelRouteCalculation()
+    },
+    [cancelRouteCalculation]
+  )
   useEffect(() => {
     const dismiss = (event: PointerEvent) => {
       const panel = conditionsRef.current
@@ -262,7 +315,9 @@ export default function BuyerWorkspace() {
     activeCar && activeTrip?.route
       ? estimateFit(activeCar, activeTrip.route, scenario)
       : null
-  const routing = trips.some((trip) => trip.status === 'loading')
+  // Use store routing state if available, fall back to derived state
+  const routing =
+    routingFromStore || trips.some((trip) => trip.status === 'loading')
   const routeFingerprint = trips
     .map((trip) => `${trip.id}:${trip.roundTrip}`)
     .join('|')
