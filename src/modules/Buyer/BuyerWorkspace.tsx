@@ -1,4 +1,12 @@
-import { lazy, Suspense, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  lazy,
+  Suspense,
+  useCallback,
+  useEffect,
+  useMemo,
+  useRef,
+  useState
+} from 'react'
 import {
   FiArrowRight,
   FiArrowUp,
@@ -21,11 +29,9 @@ import ReachDiscovery from './ReachDiscovery'
 import { originKey } from './reachModel'
 import VehicleConfiguration from './VehicleConfiguration'
 import { groupVehicleFamilies } from './vehicleFamilies'
-import type { CarVariant } from '../../types'
 import ScenarioSlider from './ScenarioSlider'
 import { useCarsQuery } from '../../queries/carQuery'
 import PlaceSearch from './PlaceSearch'
-import { fetchRoadRoute, fetchRouteElevation } from './buyerApi'
 import {
   durationText,
   estimateFit,
@@ -39,9 +45,7 @@ import type {
   Scenario,
   VehicleOption,
   TerrainInputs,
-  ElevationProfile,
   DiscoveryResult,
-  DiscoveryPlace,
   MapViewport
 } from './types'
 import {
@@ -53,17 +57,12 @@ import {
 } from './workspaceStorage'
 import { useRouteCalculation } from './useRouteCalculation'
 import { useWorkspaceStore } from './workspaceStore'
+import { useVehicleSelection } from './useVehicleSelection'
+import { useGeolocation } from './useGeolocation'
+import { useTripManagement } from './useTripManagement'
 import './buyer.css'
 const BuyerMap = lazy(() => import('./BuyerMap'))
 const NO_TRIPS: LifeTrip[] = []
-const unavailableTerrain = (): ElevationProfile => ({
-  status: 'unavailable',
-  source: 'USGS 3DEP',
-  sampleSpacingMeters: 0,
-  samples: [],
-  ascentMeters: null,
-  descentMeters: null
-})
 const statusLabel = {
   'reserve-met': 'Reserve met',
   'below-reserve': 'Below reserve',
@@ -112,16 +111,56 @@ export default function BuyerWorkspace() {
   } = useCarsQuery(year, shortlist)
   const [scenario, setScenario] = useState<Scenario>(stored.snapshot.scenario)
   const [notice, setNotice] = useState('')
-  const [locating, setLocating] = useState(false)
   const [discovery, setDiscovery] = useState<DiscoveryResult | null>(null)
   const [exploreViewport, setExploreViewport] = useState<MapViewport | null>(
     null
   )
   const [mapMode, setMapMode] = useState<'trips' | 'discover'>('discover')
-  const routeRequestRef = useRef<AbortController | null>(null)
-  const routeRequestIdRef = useRef(0)
   const conditionsRef = useRef<HTMLDetailsElement>(null)
   const { cancel: cancelRouteCalculation } = useRouteCalculation()
+
+  // Navigation helper - defined early for use in hooks
+  const goToSection = useCallback((id: string) => {
+    if (id === 'buyer-catalog') setCatalogOpen(true)
+    requestAnimationFrame(() => {
+      const section = document.getElementById(id)
+      section?.scrollIntoView({ block: 'start' })
+      section?.focus({ preventScroll: true })
+    })
+  }, [])
+
+  // Geolocation hook
+  const { locating, requestLocation } = useGeolocation(setNotice)
+
+  // Trip management hook
+  const {
+    setHome,
+    addTrip: addTripFromHook,
+    addDiscoveryTrip,
+    invalidateTrip,
+    recalculateRoutes,
+    routeRequestRef,
+    routeRequestIdRef
+  } = useTripManagement({
+    trips,
+    setTrips,
+    origin,
+    setOrigin,
+    setActiveTripId,
+    setNotice,
+    setMapMode,
+    goToSection
+  })
+
+  // Vehicle selection hook
+  const { toggleCar, configureCar, suggestCars } = useVehicleSelection({
+    shortlist,
+    setShortlist,
+    setConfigurations,
+    activeVehicle,
+    setActiveVehicle,
+    setNotice
+  })
   const routingFromStore = useWorkspaceStore((s) => s.routing)
   const setStoreTrips = useWorkspaceStore((s) => s.setTrips)
   const setStoreOrigin = useWorkspaceStore((s) => s.setOrigin)
@@ -166,11 +205,13 @@ export default function BuyerWorkspace() {
     setStoreActiveTripId(activeTripId)
   }, [activeTripId, setStoreActiveTripId])
 
+  // Cleanup effect - routeRequestRef is stable (from hook)
   useEffect(
     () => () => {
       routeRequestRef.current?.abort()
       cancelRouteCalculation()
     },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
     [cancelRouteCalculation]
   )
   useEffect(() => {
@@ -238,6 +279,7 @@ export default function BuyerWorkspace() {
     () => (catalog ? reconcileWorkspace(snapshot, options) : snapshot),
     [catalog, snapshot, options]
   )
+  /* eslint-disable react-hooks/set-state-in-effect -- Reconcile workspace when catalog loads, intentional sync pattern */
   useEffect(() => {
     if (!catalog || isPlaceholderData) return
     if (JSON.stringify(shortlist) !== JSON.stringify(reconciled.shortlist)) {
@@ -256,6 +298,7 @@ export default function BuyerWorkspace() {
   useEffect(() => {
     if (!isPlaceholderData) setSaveAvailable(saveWorkspace(reconciled))
   }, [reconciled, isPlaceholderData])
+  /* eslint-enable react-hooks/set-state-in-effect */
   const makes = useMemo(
     () => [...new Set(options.map((option) => option.car.brand))].sort(),
     [options]
@@ -321,218 +364,33 @@ export default function BuyerWorkspace() {
   const routeFingerprint = trips
     .map((trip) => `${trip.id}:${trip.roundTrip}`)
     .join('|')
+  /* eslint-disable react-hooks/set-state-in-effect -- Reset pagination when filters change */
   useEffect(() => {
     setLimit(18)
   }, [query, make, year])
-  function goToSection(id: string) {
-    if (id === 'buyer-catalog') setCatalogOpen(true)
-    requestAnimationFrame(() => {
-      const section = document.getElementById(id)
-      section?.scrollIntoView({ block: 'start' })
-      section?.focus({ preventScroll: true })
-    })
-  }
+  /* eslint-enable react-hooks/set-state-in-effect */
+
   function changeGuide(stage: GuideStage) {
     setGuideStage(stage)
     saveGuide(stage)
   }
-  function setHome(place: Place | null) {
-    routeRequestRef.current?.abort()
-    routeRequestIdRef.current++
-    const nextTrips = trips.map((trip): LifeTrip => ({
-      ...trip,
-      status: 'idle',
-      route: null,
-      error: undefined
-    }))
-    setOrigin(place)
-    setNotice('')
-    setTrips(nextTrips)
-    if (place && nextTrips.length) void mapPlaces(nextTrips, place)
-  }
-  function invalidateTrip(id: string, remove = false) {
-    routeRequestRef.current?.abort()
-    routeRequestIdRef.current++
-    const nextTrips = trips
-      .filter((trip) => !remove || trip.id !== id)
-      .map((trip): LifeTrip => ({
-        ...trip,
-        ...(trip.id === id
-          ? { roundTrip: !trip.roundTrip, route: null, status: 'idle' }
-          : trip.status === 'loading'
-            ? { status: 'idle' }
-            : {}),
-        error: undefined
-      }))
-    setTrips(nextTrips)
-    if (origin && nextTrips.length) void mapPlaces(nextTrips)
-  }
-  function chooseDiscoveryPlace(place: DiscoveryPlace, roundTrip: boolean) {
-    if (!origin || trips.length >= 5 || !place.route) return
-    const trip: LifeTrip = {
-      id: crypto.randomUUID(),
-      label: place.label,
-      place,
-      roundTrip,
-      // Discovery continues enriching its own route. Keep the saved trip immutable.
-      route: { ...place.route },
-      status: 'ready'
-    }
-    setTrips((previous) => [...previous, trip])
-    setActiveTripId(trip.id)
-    setMapMode('trips')
-    goToSection('buyer-road-view')
-    if (!trip.route!.elevation) {
-      // Terrain may still be loading when a discovery result is saved as a trip.
-      const controller =
-        routeRequestRef.current && !routeRequestRef.current.signal.aborted
-          ? routeRequestRef.current
-          : new AbortController()
-      routeRequestRef.current = controller
-      const current = routeRequestIdRef.current
-      void fetchRouteElevation(
-        origin.coordinates,
-        place.coordinates,
-        roundTrip,
-        controller.signal
-      )
-        .catch(unavailableTerrain)
-        .then((elevation) => {
-          if (
-            current !== routeRequestIdRef.current ||
-            controller.signal.aborted
-          )
-            return
-          setTrips((previous) =>
-            previous.map((item) =>
-              item.id === trip.id && item.route
-                ? { ...item, route: { ...item.route, elevation } }
-                : item
-            )
-          )
-        })
-    }
-  }
+
+  // Wrapper for addTrip that handles local UI state
   function addTrip() {
-    if (!destination || trips.length >= 5) return
-    const trip: LifeTrip = {
-      id: crypto.randomUUID(),
-      label: tripLabel.trim() || destination.label.split(',')[0] || 'My place',
-      place: destination,
-      roundTrip: true,
-      route: null,
-      status: 'idle'
-    }
-    setTrips((previous) => [...previous, trip])
-    setActiveTripId(trip.id)
+    if (!destination) return
+    addTripFromHook(destination, tripLabel)
     setDestination(null)
     setTripLabel('')
     setComposerOpen(false)
     setPickerKey((previous) => previous + 1)
-    setNotice('')
-    if (origin) void mapPlaces([...trips, trip])
   }
-  async function mapPlaces(routeTrips = trips, from = origin) {
-    if (!from || !routeTrips.length) return
-    routeRequestRef.current?.abort()
-    const controller = new AbortController()
-    routeRequestRef.current = controller
-    const current = ++routeRequestIdRef.current
-    const deadline = setTimeout(() => controller.abort(), 25000)
-    setNotice('')
-    setTrips(
-      routeTrips.map((trip) => ({
-        ...trip,
-        status: 'loading',
-        route: null,
-        error: undefined
-      }))
-    )
-    await Promise.all(
-      routeTrips.map(async (trip) => {
-        try {
-          const route = await fetchRoadRoute(
-            from.coordinates,
-            trip.place.coordinates,
-            trip.roundTrip,
-            controller.signal
-          )
-          if (
-            current === routeRequestIdRef.current &&
-            !controller.signal.aborted
-          )
-            setTrips((previous) =>
-              previous.map((item) =>
-                item.id === trip.id ? { ...item, status: 'ready', route } : item
-              )
-            )
-          if (
-            current === routeRequestIdRef.current &&
-            !controller.signal.aborted
-          ) {
-            void fetchRouteElevation(
-              from.coordinates,
-              trip.place.coordinates,
-              trip.roundTrip,
-              controller.signal
-            )
-              .catch(unavailableTerrain)
-              .then((elevation) => {
-                if (
-                  current !== routeRequestIdRef.current ||
-                  controller.signal.aborted
-                )
-                  return
-                setTrips((previous) =>
-                  previous.map((item) =>
-                    item.id === trip.id && item.route
-                      ? { ...item, route: { ...item.route, elevation } }
-                      : item
-                  )
-                )
-              })
-          }
-        } catch (error) {
-          if (current === routeRequestIdRef.current)
-            setTrips((previous) =>
-              previous.map((item) =>
-                item.id === trip.id
-                  ? {
-                      ...item,
-                      status: 'error',
-                      error: controller.signal.aborted
-                        ? 'The route request timed out. Please try again.'
-                        : error instanceof Error
-                          ? error.message
-                          : 'Route unavailable.'
-                    }
-                  : item
-              )
-            )
-        }
-      })
-    )
-    clearTimeout(deadline)
-    if (current === routeRequestIdRef.current)
-      setTrips((previous) =>
-        previous.map((trip) =>
-          trip.status === 'loading'
-            ? {
-                ...trip,
-                status: 'error',
-                error: 'The route request timed out. Please try again.'
-              }
-            : trip
-        )
-      )
-  }
-  const restoreRoutes = useRef(() => {})
-  restoreRoutes.current = () => {
-    if (stored.snapshot.origin && stored.snapshot.trips.length)
-      void mapPlaces(stored.snapshot.trips, stored.snapshot.origin)
-  }
+
+  // Restore routes on initial mount
   useEffect(() => {
-    restoreRoutes.current()
+    if (stored.snapshot.origin && stored.snapshot.trips.length) {
+      recalculateRoutes()
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [])
   function startFresh() {
     routeRequestRef.current?.abort()
@@ -559,94 +417,22 @@ export default function BuyerWorkspace() {
     setSaveAvailable(saveWorkspace(emptyWorkspace()))
     setNotice('Fresh start. Your saved cars and places have been cleared.')
   }
-  function toggleCar(option: VehicleOption) {
-    const id = option.variant.id
-    if (shortlist.includes(id)) {
-      setShortlist((previous) => previous.filter((value) => value !== id))
-      return
-    }
-    if (shortlist.length >= 3) {
-      setNotice(
-        'You can compare three cars at a time. Remove one to add another.'
-      )
-      return
-    }
-    setShortlist((previous) => [...previous, id])
-    setActiveVehicle(id)
-    setNotice('')
-  }
-  function configureCar(option: VehicleOption, variant: CarVariant) {
-    setConfigurations((previous) => ({
-      ...previous,
-      [option.car.id]: variant.id
-    }))
-    setShortlist((previous) =>
-      previous.map((id) =>
-        option.car.variants.some((candidate) => candidate.id === id)
-          ? variant.id
-          : id
-      )
+
+  // Wrapper for suggestCars that provides required data
+  function handleSuggestCars() {
+    // Filter to trips with routes and narrow the type
+    const tripsWithRoutes = readyTrips.filter(
+      (trip): trip is LifeTrip & { route: NonNullable<LifeTrip['route']> } =>
+        trip.route !== null
     )
-    if (activeCar?.car.id === option.car.id) setActiveVehicle(variant.id)
+    suggestCars(options, filtered, tripsWithRoutes, scenario)
   }
-  function suggestCars() {
-    const visibleCars = new Set(filtered.map((option) => option.car.id))
-    const candidates = options
-      .filter((option) => visibleCars.has(option.car.id))
-      .sort((a, b) => {
-        if (!readyTrips.length)
-          return fullRange(b, scenario).range - fullRange(a, scenario).range
-        const score = (option: VehicleOption) =>
-          readyTrips.map((trip) => estimateFit(option, trip.route!, scenario))
-        const af = score(a)
-        const bf = score(b)
-        return (
-          bf.filter((fit) => fit.status === 'reserve-met').length -
-            af.filter((fit) => fit.status === 'reserve-met').length ||
-          Math.min(...bf.map((fit) => fit.margin)) -
-            Math.min(...af.map((fit) => fit.margin))
-        )
-      })
-    const brands = new Set<string>()
-    const picks: string[] = []
-    for (const option of candidates) {
-      if (brands.has(option.car.brand)) continue
-      brands.add(option.car.brand)
-      picks.push(option.variant.id)
-      if (picks.length === 3) break
-    }
-    setShortlist(picks)
-    setActiveVehicle(picks[0] ?? '')
-    setNotice(
-      'Suggestions prioritize estimated range margin, with one configuration per make. Price, retail availability, charging, and ownership costs are not ranked.'
-    )
+
+  // Wrapper for geolocation that uses setHome from trip management
+  function handleUseLocation() {
+    requestLocation(setHome)
   }
-  function useLocation() {
-    if (!navigator.geolocation) {
-      setNotice(
-        'Location access is unavailable. Search for a starting point instead.'
-      )
-      return
-    }
-    setLocating(true)
-    navigator.geolocation.getCurrentPosition(
-      (position) => {
-        setHome({
-          id: 'current-location',
-          label: 'Current location',
-          coordinates: [position.coords.longitude, position.coords.latitude]
-        })
-        setLocating(false)
-      },
-      () => {
-        setNotice(
-          'Could not access your location. You can search for a starting point instead.'
-        )
-        setLocating(false)
-      },
-      { timeout: 10000 }
-    )
-  }
+
   return (
     <main className="buyer-app">
       <a
@@ -700,7 +486,7 @@ export default function BuyerWorkspace() {
             />
             <button
               className="buyer-location-button"
-              onClick={useLocation}
+              onClick={handleUseLocation}
               disabled={locating}
               aria-label={
                 locating ? 'Finding your location' : 'Use my current location'
@@ -790,7 +576,7 @@ export default function BuyerWorkspace() {
                         <button
                           type="button"
                           className="buyer-retry-link"
-                          onClick={() => void mapPlaces()}
+                          onClick={() => recalculateRoutes()}
                           disabled={routing}
                         >
                           Retry
@@ -850,7 +636,7 @@ export default function BuyerWorkspace() {
                 readyTrips.length !== trips.length && (
                   <button
                     className="buyer-primary"
-                    onClick={() => void mapPlaces()}
+                    onClick={() => recalculateRoutes()}
                     disabled={!origin}
                   >
                     Retry road routes <FiArrowUpRight aria-hidden="true" />
@@ -1047,7 +833,7 @@ export default function BuyerWorkspace() {
               scenario={scenario}
               result={discovery}
               onResult={setDiscovery}
-              onChoose={chooseDiscoveryPlace}
+              onChoose={addDiscoveryTrip}
               canAdd={trips.length < 5}
               viewport={exploreViewport}
               onSelectPlace={selectDiscoveryPlace}
@@ -1430,7 +1216,7 @@ export default function BuyerWorkspace() {
             <button
               className="buyer-secondary"
               disabled={!filtered.length}
-              onClick={suggestCars}
+              onClick={handleSuggestCars}
             >
               Suggest by range
             </button>
